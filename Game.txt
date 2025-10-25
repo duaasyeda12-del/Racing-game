@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>3D Racing Game PWA</title>
+<link rel="manifest" href="manifest.json">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#0f1b2b;font-family:Arial,sans-serif}
+canvas{display:block;width:100%;height:100%}
+#ui{position:absolute;left:10px;top:10px;background:rgba(0,0,0,0.4);padding:8px 12px;border-radius:8px;color:#fff;font-size:14px}
+#message{position:absolute;top:60px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,0.6);padding:8px 12px;border-radius:6px;display:none;font-weight:bold;color:#fff}
+#startBtn{position:absolute;top:10px;right:10px;padding:8px 14px;border:none;background:#2b7;color:#022;border-radius:6px;font-weight:bold}
+#controls{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);display:flex;gap:20px}
+.btn{width:80px;height:80px;border-radius:50%;border:none;background:rgba(255,255,255,0.15);color:#fff;font-size:24px;backdrop-filter:blur(6px)}
+.btn:active{background:rgba(255,255,255,0.35);}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="ui">
+Lap: <span id="lap">0</span>/<span id="lapTarget">3</span><br>
+CP: <span id="cp">0</span>/<span id="cpTotal">4</span><br>
+Time: <span id="time">00:00.000</span><br>
+Speed: <span id="speed">0</span>
+</div>
+<button id="startBtn">Start Race</button>
+<div id="message"></div>
+<div id="controls">
+  <button class="btn" id="gas">🏎️</button>
+  <button class="btn" id="brake">🅱️</button>
+</div>
+
+<script src="https://unpkg.com/three@0.155.0/build/three.min.js"></script>
+<script>
+// === Scene Setup ===
+const canvas=document.getElementById('game'),renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+renderer.setSize(window.innerWidth,window.innerHeight);renderer.setPixelRatio(devicePixelRatio);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x1e3f72);
+const camera=new THREE.PerspectiveCamera(60,innerWidth/innerHeight,0.1,1000);camera.position.set(0,10,-18);
+scene.add(new THREE.HemisphereLight(0xffffff,0x333333,1.0));
+const dir=new THREE.DirectionalLight(0xffffff,0.6);dir.position.set(-20,40,20);scene.add(dir);
+
+// Ground & Track
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(200,200),new THREE.MeshLambertMaterial({color:0x226622}));
+ground.rotation.x=-Math.PI/2;scene.add(ground);
+const track=new THREE.Mesh(new THREE.BoxGeometry(50,0.2,42),new THREE.MeshLambertMaterial({color:0x5555aa}));
+track.position.y=0.1;scene.add(track);
+
+// Walls
+const wallMat=new THREE.MeshLambertMaterial({color:0xaa2222});const walls=[];
+function addWall(x,z,w,h,rot=0){const g=new THREE.BoxGeometry(w,h,2);const m=new THREE.Mesh(g,wallMat);m.position.set(x,h/2,z);m.rotation.y=rot;scene.add(m);walls.push(m);}
+addWall(0,-21,50,2);addWall(0,21,50,2);addWall(-25,0,2,2,Math.PI/2);addWall(25,0,2,2,Math.PI/2);
+
+// Car
+const car=new THREE.Group();
+const body=new THREE.Mesh(new THREE.BoxGeometry(2,0.8,4),new THREE.MeshLambertMaterial({color:0xffcc00}));
+body.position.y=0.6;car.add(body);scene.add(car);
+const startPos=new THREE.Vector3(0,0.6,18);car.position.copy(startPos);car.rotation.y=Math.PI;
+
+// Checkpoints
+const cpPositions=[new THREE.Vector3(0,0,-18),new THREE.Vector3(22,0,0),new THREE.Vector3(0,0,18),new THREE.Vector3(-22,0,0)];
+const cpSize=6;const checkpoints=cpPositions.map(p=>{const mat=new THREE.MeshLambertMaterial({color:0x00ff88,transparent:true,opacity:0.5});const m=new THREE.Mesh(new THREE.BoxGeometry(cpSize,0.2,cpSize),mat);m.position.copy(p);m.position.y=0.1;scene.add(m);return {pos:p.clone(),mesh:m,passed:false,mat};});
+
+// Sparks
+const sparks=[];function createSpark(pos){const g=new THREE.SphereGeometry(0.1,6,6);const m=new THREE.Mesh(g,new THREE.MeshBasicMaterial({color:0xffff33}));m.position.copy(pos);scene.add(m);sparks.push({mesh:m,life:0.3});}
+
+// UI
+let lapTarget=3,currentLap=0,currentCP=0,raceStarted=false,finished=false,startTime=0,raceTime=0;
+const lapEl=document.getElementById('lap'),cpEl=document.getElementById('cp'),timeEl=document.getElementById('time'),speedEl=document.getElementById('speed');
+document.getElementById('lapTarget').textContent=lapTarget;
+document.getElementById('cpTotal').textContent=checkpoints.length;
+const msgEl=document.getElementById('message');function showMsg(t,d=1200){msgEl.textContent=t;msgEl.style.display='block';setTimeout(()=>msgEl.style.display='none',d);}
+
+// Sounds
+const engine=new Audio('engine.mp3');engine.loop=true;engine.volume=0.15;
+const cpSound=new Audio('checkpoint.mp3');cpSound.volume=0.3;
+const finishSound=new Audio('finish.mp3');finishSound.volume=0.5;
+
+// Physics
+const state={speed:0,maxSpeed:40,accel:35,brake:60,drag:10,steer:Math.PI};
+let tilt=0;let keys={w:false,s:false};
+window.addEventListener('deviceorientation',e=>{tilt=e.gamma/45;});
+function hold(id,key){const el=document.getElementById(id);el.addEventListener('touchstart',e=>{e.preventDefault();keys[key]=true;});el.addEventListener('touchend',e=>{e.preventDefault();keys[key]=false;});}
+hold('gas','w');hold('brake','s');
+
+// Start
+document.getElementById('startBtn').onclick=()=>{raceStarted=true;finished=false;startTime=performance.now();currentLap=1;lapEl.textContent=currentLap;showMsg('GO!');engine.play();};
+
+// Checkpoints
+function checkCP(){for(let i=0;i<checkpoints.length;i++){const c=checkpoints[i];if(!c.passed && car.position.distanceTo(c.pos)<cpSize*0.6){c.passed=true;currentCP++;cpEl.textContent=currentCP+'/'+checkpoints.length;cpSound.play();showMsg('Checkpoint '+currentCP);c.mesh.material.opacity=1;setTimeout(()=>{c.mesh.material.opacity=0.5;},300);if(currentCP>=checkpoints.length) finishLap();break;}}}
+function finishLap(){checkpoints.forEach(c=>c.passed=false);currentCP=0;cpEl.textContent='0/'+checkpoints.length;if(currentLap<lapTarget){currentLap++;lapEl.textContent=currentLap;showMsg('Lap '+currentLap);}else{finished=true;raceStarted=false;raceTime=performance.now()-startTime;showMsg('Finished! '+fmt(raceTime));engine.pause();finishSound.play();}}
+function fmt(ms){const m=Math.floor(ms/60000),s=Math.floor((ms%60000)/1000),mm=Math.floor(ms%1000);return`${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}.${String(mm).padStart(3,'0')}`;}
+function clamp(pos){const b=24;if(pos.x>b){pos.x=b;createSpark(car.position);}if(pos.x<-b){pos.x=-b;createSpark(car.position);}if(pos.z>b){pos.z=b;createSpark(car.position);}if(pos.z<-b){pos.z=-b;createSpark(car.position);}}
+
+// Camera
+function updateCamera(){const rel=new THREE.Vector3(0,4,-10).applyQuaternion(car.quaternion);camera.position.lerp(new THREE.Vector3().copy(car.position).add(rel),0.12);const lookAt=new THREE.Vector3(0,1.6,4).applyQuaternion(car.quaternion).add(car.position);camera.lookAt(lookAt);}
+
+// Animate
+let last=performance.now();
+function animate(now){const dt=Math.min((now-last)/1000,0.05);last=now;
+if(raceStarted && !finished){car.rotation.y+=tilt*state.steer*dt;if(keys.w) state.speed+=state.accel*dt;else if(keys.s) state.speed-=state.brake*dt;else state.speed-=state.drag*dt;state.speed=Math.max(-5,Math.min(state.speed,state.maxSpeed));const f=new THREE.Vector3(0,0,-1).applyQuaternion(car.quaternion);car.position.addScaledVector(f,state.speed*dt*0.5);clamp(car.position);checkCP();raceTime=performance.now()-startTime;timeEl.textContent=fmt(raceTime);}
+for(let i=sparks.length-1;i>=0;i--){sparks[i].life-=dt;if(sparks[i].life<=0){scene.remove(sparks[i].mesh);sparks.splice(i,1);}}
+speedEl.textContent=Math.round(state.speed);updateCamera();renderer.render(scene,camera);requestAnimationFrame(animate);}
+requestAnimationFrame(animate);
+showMsg('Tilt to steer, use buttons to drive!',5000);
+</script>
+</body>
+</html>
